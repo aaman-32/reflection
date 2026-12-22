@@ -75,7 +75,7 @@ app.get('/api/download/:type', async (req, res) => {
             }
             const cache_key = buildCacheKey(video_id, media);
             const cached = await getCachedEntry(cache_key);
-            if (cached) return { ...data, title: cached.title, thumbnail: cached.thumbnail, mimetype: cached.mimetype, size: cached.size, url: `${req.protocol}://${req.get('host')}/api/tgcache/${encodeURIComponent(cached.file_id)}`, expires: Infinity, cached: true };
+            if (cached) return { ...data, title: cached.title, thumbnail: cached.thumbnail, mimetype: cached.mimetype, size: cached.size, url: `${req.protocol}://${req.get('host')}/api/dl/${encodeURIComponent(cached.file_id)}`, expires: Infinity, cached: true };
             const output_base = path.join(os.tmpdir(), `${Date.now()}_${(data.title || query).replace(/[^a-zA-Z0-9]/g, '_')}`);
             const cookies = path.join(process.cwd(), 'cookies.txt');
             await youtubeDl.exec(url, {
@@ -98,7 +98,7 @@ app.get('/api/download/:type', async (req, res) => {
             const entry = await saveToTelegramCache(cache_key, buffer, file_name, { title: data.title || video_id!, thumbnail: data.thumbnail, mimetype: data.mimetype, media });
             if (entry && data.size <= 20 * 1024 * 1024) {
                 const base_url = `${req.protocol}://${req.get('host')}`;
-                data.url = `${base_url}/api/tgcache/${encodeURIComponent(entry.file_id)}`;
+                data.url = `${base_url}/api/dl/${encodeURIComponent(entry.file_id)}`;
                 data.expires = Infinity;
             } else {
                 const uploaded = await upload_file(buffer, file_name, data.mimetype);
@@ -154,13 +154,21 @@ app.post('/api/upload/:type', _upload.single('image'), async (req, res) => {
     }
 });
 
-app.get('/api/tgcache/:fileId', async (req, res) => {
+app.get('/api/dl/:fileId', async (req, res) => {
     try {
         const tg_url = await getTelegramFileStreamUrl(req.params.fileId);
         const upstream = await axios.get(tg_url, { responseType: 'stream' });
-        const content_type = upstream.headers['content-type'];
+        const ext = path.extname(new URL(tg_url).pathname).toLowerCase();
+        const mimeMap: Record<string, string> = {
+            '.mp3': 'audio/mpeg',
+            '.m4a': 'audio/mp4',
+            '.ogg': 'audio/ogg; codecs=opus',
+            '.mp4': 'video/mp4',
+        };
+        const content_type = mimeMap[ext] || (upstream.headers['content-type'] ? String(upstream.headers['content-type']) : 'application/octet-stream');
         const content_length = upstream.headers['content-length'];
-        if (content_type) res.setHeader('Content-Type', String(content_type));
+        res.setHeader('Content-Type', content_type);
+        res.setHeader('Accept-Ranges', 'bytes');
         if (content_length) res.setHeader('Content-Length', String(content_length));
         upstream.data.pipe(res);
     } catch (error: any) {
