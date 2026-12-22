@@ -154,9 +154,9 @@ app.post('/api/upload/:type', _upload.single('image'), async (req, res) => {
     }
 });
 
-app.get('/api/dl/:fileId', async (req, res) => {
+app.get('/api/dl/:id', async (req, res) => {
     try {
-        const tg_url = await getTelegramFileStreamUrl(req.params.fileId);
+        const tg_url = await getTelegramFileStreamUrl(req.params.id);
         const upstream = await axios.get(tg_url, { responseType: 'stream' });
         const ext = path.extname(new URL(tg_url).pathname).toLowerCase();
         const mimeMap: Record<string, string> = {
