@@ -5,7 +5,7 @@
   "main": "index.js",
   "scripts": {
     "dev": "tsx watch --env-file=.env src/app.ts",
-    "start": "tsx --env-file=.env src/app.ts",
+    "start": "tsx src/app.ts",
     "test": "node --env-file=.env test.js",
     "init": "echo { \"max_process_limit\": 1, \"max_upload_size\": 104857600, \"port\": 8080, \"max_tg_upload_size\": 52428800, \"max_tg_download_size\": 20971520 } > configs.json"
   },
