@@ -1,5 +1,5 @@
 import express from 'express';
-import cors from "cors";
+import cors from 'cors';
 import axios from 'axios';
 import yts from 'yt-search';
 import youtubeDl from 'youtube-dl-exec';
@@ -17,27 +17,45 @@ app.use(cors());
 const _upload = multer({ dest: os.tmpdir() });
 const _queue = new PQueue({ concurrency: configs.max_process_limit || 1 });
 
-app.get('/api', (_, res) => res.json({ message: "API is up and running!" }));
+app.get('/api', (_, res) => res.json({ message: 'API is up and running!' }));
 
 app.get('/api/dl/:id', async (req, res) => {
     try {
         const { id } = req.params;
-        const { type = 'int', media = 'audio' } = req.query as { type: 'int' | 'ext', media: 'audio' | 'video' };
+        const { type = 'int', media = 'audio' } = req.query as { type?: 'int' | 'ext'; media?: 'audio' | 'video' };
+
         if (type === 'int') {
             const files = fs.readdirSync(os.tmpdir()).filter(f => f.startsWith(path.basename(id)));
             const file_path = path.join(os.tmpdir(), files[0] || '');
-            if (!fs.existsSync(file_path)) throw new Error('File not found or has expired.', { cause: 404 });
+            if (!files[0] || !fs.existsSync(file_path)) throw new Error('File not found or has expired.', { cause: 404 });
             const stats = fs.statSync(file_path);
             res.sendFile(file_path, { headers: { 'Content-Type': media === 'audio' ? 'audio/mpeg' : 'video/mp4', 'Content-Length': stats.size } });
         } else {
-            const { data } = await axios.get(`${configs.tg_api}/getFile`, { params: { file_id: id } });
+            let file_id = id;
+            const entry = await cached_entry(id);
+            if (entry?.[media]) {
+                if (entry[media]!.file_id) file_id = entry[media]!.file_id!;
+                else {
+                    const fwd = await axios.post(`${configs.tg_api}/forwardMessage`, {
+                        chat_id: process.env.TG_CHANNEL_ID,
+                        from_chat_id: process.env.TG_CHANNEL_ID,
+                        message_id: entry[media]!.message,
+                        disable_notification: true
+                    });
+                    const fwd_msg = fwd.data.result;
+                    file_id = media === 'audio' ? fwd_msg.audio?.file_id : fwd_msg.video?.file_id;
+                    axios.post(`${configs.tg_api}/deleteMessage`, { chat_id: process.env.TG_CHANNEL_ID, message_id: fwd_msg.message_id }).catch(() => { });
+                }
+            }
+            if (!file_id) throw new Error('Could not resolve Telegram file_id', { cause: 404 });
+            const { data } = await axios.get(`${configs.tg_api}/getFile`, { params: { file_id } });
             const filePath = data.result?.file_path;
-            if (!filePath) throw new Error('Telegram getFile did not return a file_path');
+            if (!filePath) throw new Error('Telegram getFile did not return a file_path', { cause: 502 });
             const url = `${configs.tg_file_api}/${filePath}`;
             const upstream = await axios.get(url, { responseType: 'stream' });
             const ext = path.extname(new URL(url).pathname).toLowerCase();
-            const mimeMap: Record<string, string> = { '.mp3': 'audio/mpeg', '.m4a': 'audio/mp4', '.ogg': 'audio/ogg; codecs=opus', '.mp4': 'video/mp4' };
-            const content_type = mimeMap[ext] || (upstream.headers['content-type'] ? String(upstream.headers['content-type']) : 'application/octet-stream');
+            const mime_map: Record<string, string> = { '.mp3': 'audio/mpeg', '.m4a': 'audio/mp4', '.ogg': 'audio/ogg; codecs=opus', '.mp4': 'video/mp4' };
+            const content_type = mime_map[ext] || (upstream.headers['content-type'] ? String(upstream.headers['content-type']) : 'application/octet-stream');
             const content_length = upstream.headers['content-length'];
             res.setHeader('Content-Type', content_type);
             res.setHeader('Accept-Ranges', 'bytes');
@@ -46,7 +64,7 @@ app.get('/api/dl/:id', async (req, res) => {
         }
     } catch (error: any) {
         console.error('Dl error:', error.message);
-        res.status(error.cause).json({ error: error.message || '' });
+        res.status(error.cause || 500).json({ error: error.message || 'Internal Server Error' });
     }
 });
 
@@ -87,11 +105,9 @@ app.get('/api/download/:type', async (req, res) => {
     const { query, media = 'video' } = req.query as { query?: string; media?: 'video' | 'audio' };
     const data = { id: '', mode: 'download', type, query, media, title: '', thumbnail: '', mimetype: '', size: 0, url: '', expires: Date.now(), cached: false };
     let temp = '', file_name = '';
-
     try {
         if (!query) throw new Error('Query parameter is required', { cause: 400 });
         if (type !== 'yt') throw new Error('Unsupported download type', { cause: 400 });
-
         data.id = query.match(/(?:https?:\/\/)?(?:youtu\.be\/|(?:www\.|m\.)?youtube\.com\/(?:watch\?v=|v\/|embed\/|shorts\/)?)([a-zA-Z0-9_-]{11})/i)?.[1] || '';
         const result = await _queue.add(async () => {
             let url = query;
@@ -104,9 +120,13 @@ app.get('/api/download/:type', async (req, res) => {
                 data.title = video.title;
                 data.thumbnail = video.thumbnail || '';
             }
+            const cache_key = `${type}:${data.id}`;
             const base = `${req.protocol}://${req.get('host')}/api/dl`;
-            const cached = await cached_entry(data.id);
-            if (cached) return { ...data, title: cached.title, thumbnail: cached.thumbnail, mimetype: cached[media]?.mimetype, size: cached[media]?.size, url: `${base}/${data.id}`, expires: Infinity, cached: true };
+            const cached = await cached_entry(cache_key);
+            const cachedMedia = cached?.[media];
+            if (cached && cachedMedia) {
+                return { ...data, title: cached.title, thumbnail: cached.thumbnail, mimetype: cachedMedia.mimetype, size: cachedMedia.size, url: `${base}/${encodeURIComponent(cache_key)}?type=ext&media=${media}`, expires: Infinity, cached: true };
+            }
             const output_base = path.join(os.tmpdir(), `${Date.now()}_${(data.title || query).replace(/[^a-zA-Z0-9]/g, '_')}`);
             const cookies = path.join(process.cwd(), 'cookies.txt');
             await youtubeDl.exec(url, {
@@ -114,27 +134,25 @@ app.get('/api/download/:type', async (req, res) => {
                 format: media === 'audio' ? 'bestaudio/best' : 'bestvideo*[height<=720]+bestaudio/best[height<=720]',
                 cookies: fs.existsSync(cookies) ? cookies : undefined,
                 jsRuntimes: 'node',
-                ...(media === 'audio' ? { extractAudio: true, audioFormat: 'mp3' } : { mergeOutputFormat: 'mp4' }),
+                ...(media === 'audio' ? { extractAudio: true, audioFormat: 'mp3' } : { mergeOutputFormat: 'mp4' })
             });
             const files = fs.readdirSync(os.tmpdir()).filter(f => f.startsWith(path.basename(output_base)));
             temp = path.join(os.tmpdir(), files[0] || '');
             file_name = path.basename(temp);
             data.mimetype = media === 'audio' ? 'audio/mpeg' : 'video/mp4';
-            if (!temp || !fs.existsSync(temp)) throw new Error('Failed to prepare media file', { cause: 500 });
+            if (!files[0] || !fs.existsSync(temp)) throw new Error('Failed to prepare media file', { cause: 500 });
             const stats = fs.statSync(temp);
             data.size = stats.size;
-            const entry = await save_cache(data.id, temp, file_name, { title: data.title, thumbnail: data.thumbnail, mimetype: data.mimetype, media });
+            const entry = await save_cache(cache_key, temp, file_name, { title: data.title || data.id, thumbnail: data.thumbnail, mimetype: data.mimetype, media });
             if (entry && data.size <= (configs.max_tg_download_size || 20 * 1024 * 1024)) {
-                data.url = `${base}/${data.id}?type=ext`;
+                data.url = `${base}/${encodeURIComponent(cache_key)}?type=ext&media=${media}`;
                 data.expires = Infinity;
             } else {
-                data.url = `${base}/${file_name.split('.')[0]}?type=int`;
-                data.expires = 1000 * 60 * 60 * 15;
+                data.url = `${base}/${file_name.split('.')[0]}?type=int&media=${media}`;
+                data.expires = Date.now() + 1000 * 60 * 60 * 15;
             }
-            data.url += `&media=${media}`;
             return data;
         });
-
         res.json({ ...result });
     } catch (error: any) {
         console.error(error);
@@ -152,7 +170,6 @@ app.post('/api/upload/:type', _upload.single('image'), async (req, res) => {
         if (!file) throw new Error('No file uploaded', { cause: 400 });
         const stats = fs.statSync(file.path);
         data.size = stats.size;
-
         if (type === 'image') {
             if (!process.env.IMGBB_API_KEY) throw new Error('Required environment variable is missing.', { cause: 500 });
             const base64 = fs.readFileSync(file.path, { encoding: 'base64' });
@@ -164,11 +181,15 @@ app.post('/api/upload/:type', _upload.single('image'), async (req, res) => {
             data.url = img.display_url;
         } else if (type === 'file') {
             const file_name = `${Date.now()}_${file.originalname || 'upload'}`;
+            const dest_path = path.join(os.tmpdir(), file_name);
+            fs.renameSync(file.path, dest_path);
             data.mimetype = file.mimetype || 'application/octet-stream';
             const base = `${req.protocol}://${req.get('host')}/api/dl`;
-            data.url = `${base}/${file_name.split('.')[0]}?&type=int`;
-            data.expires = -1000 * 60 * 60 * 15;
-        } else throw new Error('Unsupported upload type', { cause: 400 });
+            data.url = `${base}/${file_name.split('.')[0]}?type=int`;
+            data.expires = Date.now() + 1000 * 60 * 60 * 15;
+        } else {
+            throw new Error('Unsupported upload type', { cause: 400 });
+        }
         res.json({ ...data });
     } catch (error: any) {
         console.error(error);
